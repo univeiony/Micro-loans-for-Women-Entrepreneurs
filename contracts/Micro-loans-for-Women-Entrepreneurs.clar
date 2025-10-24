@@ -284,3 +284,98 @@
         platform-fee-rate: PLATFORM_FEE_RATE,
     }
 )
+
+(define-constant ERR_LOAN_ALREADY_FUNDED (err u200))
+(define-constant ERR_LOAN_NOT_FUNDED (err u201))
+(define-constant ERR_AMOUNT_MISMATCH (err u202))
+(define-constant ERR_LOAN_ALREADY_REPAID_SECURE (err u203))
+
+(define-data-var secure-loan-counter uint u0)
+
+(define-map secure-loans
+    uint
+    {
+        borrower: principal,
+        principal-amount: uint,
+        lender: (optional principal),
+        funded: bool,
+        repaid: bool,
+        due-height: uint,
+    }
+)
+
+(define-public (create-secure-loan (principal-amount uint) (duration-blocks uint))
+    (let (
+            (loan-id (+ (var-get secure-loan-counter) u1))
+            (due-block (+ burn-block-height duration-blocks))
+        )
+        (asserts! (>= principal-amount MIN_LOAN_AMOUNT) ERR_MINIMUM_AMOUNT)
+        (asserts! (<= principal-amount MAX_LOAN_AMOUNT) ERR_MAXIMUM_AMOUNT)
+        (asserts! (>= duration-blocks MIN_DURATION_BLOCKS) ERR_INVALID_DURATION)
+        (asserts! (<= duration-blocks MAX_DURATION_BLOCKS) ERR_INVALID_DURATION)
+        
+        (map-set secure-loans loan-id {
+            borrower: tx-sender,
+            principal-amount: principal-amount,
+            lender: none,
+            funded: false,
+            repaid: false,
+            due-height: due-block,
+        })
+        
+        (var-set secure-loan-counter loan-id)
+        (ok loan-id)
+    )
+)
+
+(define-public (lender-fund (loan-id uint) (amount uint))
+    (let ((loan (unwrap! (map-get? secure-loans loan-id) ERR_LOAN_NOT_FOUND)))
+        (asserts! (not (get funded loan)) ERR_LOAN_ALREADY_FUNDED)
+        (asserts! (is-eq amount (get principal-amount loan)) ERR_AMOUNT_MISMATCH)
+        
+        (try! (stx-transfer? amount tx-sender (get borrower loan)))
+        
+        (map-set secure-loans loan-id
+            (merge loan {
+                lender: (some tx-sender),
+                funded: true,
+            })
+        )
+        
+        (ok true)
+    )
+)
+
+(define-public (borrower-repay (loan-id uint) (repay-amount uint))
+    (let ((loan (unwrap! (map-get? secure-loans loan-id) ERR_LOAN_NOT_FOUND)))
+        (asserts! (get funded loan) ERR_LOAN_NOT_FUNDED)
+        (asserts! (not (get repaid loan)) ERR_LOAN_ALREADY_REPAID_SECURE)
+        (asserts! (is-eq tx-sender (get borrower loan)) ERR_NOT_AUTHORIZED)
+        
+        (let (
+                (loan-lender (unwrap! (get lender loan) ERR_LOAN_NOT_FUNDED))
+                (expected-amount (+ (get principal-amount loan) (/ (* (get principal-amount loan) INTEREST_RATE) u100)))
+            )
+            (asserts! (is-eq repay-amount expected-amount) ERR_AMOUNT_MISMATCH)
+            
+            (try! (stx-transfer? repay-amount tx-sender loan-lender))
+            
+            (map-set secure-loans loan-id
+                (merge loan { repaid: true })
+            )
+            
+            (ok true)
+        )
+    )
+)
+
+(define-read-only (get-secure-loan (loan-id uint))
+    (map-get? secure-loans loan-id)
+)
+
+(define-read-only (get-loan-lender (loan-id uint))
+    (match (map-get? secure-loans loan-id)
+        loan (get lender loan)
+        none
+    )
+)
