@@ -10,6 +10,10 @@
 (define-constant ERR_LOAN_OVERDUE (err u108))
 (define-constant ERR_MINIMUM_AMOUNT (err u109))
 (define-constant ERR_MAXIMUM_AMOUNT (err u110))
+(define-constant ERR_EXTENSION_ALREADY_REQUESTED (err u111))
+(define-constant ERR_EXTENSION_NOT_FOUND (err u112))
+(define-constant ERR_EXTENSION_REJECTED (err u113))
+(define-constant ERR_CANNOT_EXTEND_REPAID (err u114))
 
 (define-constant MIN_LOAN_AMOUNT u100)
 (define-constant MAX_LOAN_AMOUNT u10000)
@@ -17,11 +21,14 @@
 (define-constant MAX_DURATION_BLOCKS u14400)
 (define-constant INTEREST_RATE u5)
 (define-constant PLATFORM_FEE_RATE u2)
+(define-constant EXTENSION_FEE_RATE u3)
+(define-constant MAX_EXTENSION_BLOCKS u2880)
 
 (define-data-var loan-counter uint u0)
 (define-data-var total-loans-issued uint u0)
 (define-data-var total-loans-repaid uint u0)
 (define-data-var platform-balance uint u0)
+(define-data-var extension-counter uint u0)
 
 (define-map loans
     uint
@@ -57,6 +64,20 @@
         total-lent: uint,
         active-loans: uint,
         completed-loans: uint,
+    }
+)
+
+(define-map loan-extensions
+    uint
+    {
+        loan-id: uint,
+        borrower: principal,
+        requested-blocks: uint,
+        extension-fee: uint,
+        approved: bool,
+        rejected: bool,
+        requested-at: uint,
+        processed-at: (optional uint),
     }
 )
 
@@ -386,5 +407,115 @@
     (match (map-get? secure-loans loan-id)
         loan (get lender loan)
         none
+    )
+)
+
+(define-public (request-loan-extension
+        (loan-id uint)
+        (extension-blocks uint)
+    )
+    (let (
+            (loan (unwrap! (map-get? loans loan-id) ERR_LOAN_NOT_FOUND))
+            (extension-id (+ (var-get extension-counter) u1))
+            (extension-fee (/ (* (get total-amount-due loan) EXTENSION_FEE_RATE) u100))
+        )
+        (asserts! (is-eq tx-sender (get borrower loan)) ERR_NOT_AUTHORIZED)
+        (asserts! (not (get repaid loan)) ERR_CANNOT_EXTEND_REPAID)
+        (asserts! (<= extension-blocks MAX_EXTENSION_BLOCKS) ERR_INVALID_DURATION)
+        (asserts! (> extension-blocks u0) ERR_INVALID_DURATION)
+        (asserts! (is-none (get-pending-extension loan-id))
+            ERR_EXTENSION_ALREADY_REQUESTED
+        )
+
+        (try! (stx-transfer? extension-fee tx-sender CONTRACT_OWNER))
+        (var-set platform-balance (+ (var-get platform-balance) extension-fee))
+
+        (map-set loan-extensions extension-id {
+            loan-id: loan-id,
+            borrower: tx-sender,
+            requested-blocks: extension-blocks,
+            extension-fee: extension-fee,
+            approved: false,
+            rejected: false,
+            requested-at: burn-block-height,
+            processed-at: none,
+        })
+
+        (var-set extension-counter extension-id)
+        (ok extension-id)
+    )
+)
+
+(define-public (approve-loan-extension (extension-id uint))
+    (let ((extension (unwrap! (map-get? loan-extensions extension-id) ERR_EXTENSION_NOT_FOUND)))
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+        (asserts! (not (get approved extension)) ERR_EXTENSION_ALREADY_REQUESTED)
+        (asserts! (not (get rejected extension)) ERR_EXTENSION_REJECTED)
+
+        (let (
+                (loan (unwrap! (map-get? loans (get loan-id extension))
+                    ERR_LOAN_NOT_FOUND
+                ))
+                (new-due-at (+ (get due-at loan) (get requested-blocks extension)))
+            )
+            (map-set loans (get loan-id extension)
+                (merge loan { due-at: new-due-at })
+            )
+
+            (map-set loan-extensions extension-id
+                (merge extension {
+                    approved: true,
+                    processed-at: (some burn-block-height),
+                })
+            )
+
+            (ok true)
+        )
+    )
+)
+
+(define-public (reject-loan-extension (extension-id uint))
+    (let ((extension (unwrap! (map-get? loan-extensions extension-id) ERR_EXTENSION_NOT_FOUND)))
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+        (asserts! (not (get approved extension)) ERR_EXTENSION_ALREADY_REQUESTED)
+        (asserts! (not (get rejected extension)) ERR_EXTENSION_REJECTED)
+
+        (map-set loan-extensions extension-id
+            (merge extension {
+                rejected: true,
+                processed-at: (some burn-block-height),
+            })
+        )
+
+        (ok true)
+    )
+)
+
+(define-read-only (get-extension-details (extension-id uint))
+    (map-get? loan-extensions extension-id)
+)
+
+(define-read-only (get-pending-extension (loan-id uint))
+    (let ((extension-ids (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10)))
+        (fold check-pending-extension extension-ids none)
+    )
+)
+
+(define-private (check-pending-extension
+        (extension-id uint)
+        (result (optional uint))
+    )
+    (if (is-some result)
+        result
+        (match (map-get? loan-extensions extension-id)
+            extension (if (and
+                    (not (get approved extension))
+                    (not (get rejected extension))
+                )
+                (some extension-id)
+                none
+            )
+            none
+        )
     )
 )
